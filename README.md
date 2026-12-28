@@ -2,7 +2,7 @@
 
 Script de Tampermonkey para pedir la indexación de URLs en Google Search Console sin perder la cuenta. Guarda una cola de URLs y un contador diario por cada propiedad.
 
-**No pulsa nada por ti.** El script abre la inspección de cada URL y el botón «Solicitar indexación» lo pulsas tú. Automatizar ese clic va contra las condiciones de Google y pondría en riesgo la cuenta.
+Por defecto, el script abre la inspección de cada URL y el botón «Solicitar indexación» lo pulsas tú. El **modo Auto** lo hace solo, pero tienes que activarlo tú en cada pestaña. Automatizar ese clic no está contemplado en las condiciones de Google: úsalo con poco volumen.
 
 ## Instalación
 
@@ -29,6 +29,26 @@ Entra en cualquier propiedad de Search Console. Abajo a la izquierda aparece el 
 - El límite está en 10 por defecto. Haz clic en el número para cambiarlo.
 - El contador vuelve a cero a medianoche de California, que es cuando Google reinicia la cuota: las 9:00 en España.
 - Si Google muestra el aviso de cuota superada, la propiedad queda bloqueada hasta el día siguiente.
+
+### Modo Auto
+
+Pulsa **Auto ▶▶** y el script recorre la cola él solo:
+
+1. Inspecciona la URL.
+2. Espera unos segundos y pulsa «Solicitar indexación».
+3. Espera la confirmación, cierra el aviso y pasa a la siguiente.
+
+Entre una URL y otra deja pausas al azar.
+
+Se para solo cuando:
+
+- se acaba la cola o se llega al límite del día;
+- Google avisa de que la cuota está agotada;
+- aparece un captcha (no lo resuelve; lo haces tú);
+- no aparece el botón;
+- Google no confirma en 3 minutos.
+
+También se para si pulsas **Parar ■** o recargas la página: nunca se reanuda solo.
 
 ## Enlace de carga desde un proyecto
 
