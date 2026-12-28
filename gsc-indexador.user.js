@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GSC Indexador
 // @namespace    https://github.com/gdelacc/gsc-indexador
-// @version      0.1.1
+// @version      0.2.0
 // @description  Cola de URLs por propiedad para «Solicitar indexación» en Search Console, con contador de cuota diaria.
 // @author       gdelacc
 // @match        https://search.google.com/*
@@ -228,7 +228,8 @@
         h('div', { class: 'row' },
           h('button', { class: 'main next' }, 'Siguiente ▶'),
           h('button', { class: 'done' }, 'Hecho ✓'),
-          h('button', { class: 'skip' }, 'Saltar')),
+          h('button', { class: 'skip' }, 'Saltar'),
+          h('button', { class: 'auto' }, 'Auto ▶▶')),
         h('div', { class: 'row' },
           h('button', { class: 'sm' }, 'Sitemap'), ' últimos ',
           h('input', { class: 'days', type: 'number', value: '7', min: '1' }), ' días'),
@@ -258,6 +259,7 @@
     $('.next').onclick = next;
     $('.done').onclick = () => markDone(lastProp);
     $('.skip').onclick = skip;
+    $('.auto').onclick = () => (auto.on ? stopAuto('Auto parado.') : startAuto());
     $('.sm').onclick = async () => {
       if (!lastProp) return;
       say('Leyendo el sitemap…');
@@ -314,6 +316,8 @@
     $('.next').disabled = blocked || (!s.current && !s.queue.length);
     $('.done').disabled = !s.current;
     $('.skip').disabled = !s.current;
+    $('.auto').textContent = auto.on ? 'Parar ■' : 'Auto ▶▶';
+    $('.auto').disabled = !auto.on && (blocked || (!s.current && !s.queue.length));
     $('.msg').textContent = message;
   }
 
@@ -350,6 +354,81 @@
     say('Saltada (va al final de la cola).');
   }
 
+  // ---------- auto mode ----------
+  // Runs only while the user keeps it on in this tab; never resumes after a reload.
+  const auto = { on: false, timer: null, deadline: 0 };
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const jitter = (min, max) => min + Math.random() * (max - min);
+  const visible = (el) => el && el.offsetParent !== null;
+
+  function findByText(re, scope = document) {
+    return [...scope.querySelectorAll('[role="button"], button, a, span, div')]
+      .filter((el) => el.children.length <= 2 && re.test((el.textContent || '').trim()) && visible(el))
+      .map((el) => el.closest('[role="button"], button, a') || el)
+      .find(Boolean);
+  }
+
+  // A visible reCAPTCHA or Google's "unusual traffic" wording means a human must step in.
+  const challenged = () =>
+    [...document.querySelectorAll('iframe')].some((f) => /recaptcha/.test(f.src) && visible(f)) ||
+    /no soy un robot|not a robot|tr[aá]fico inusual|unusual traffic/i.test(document.body.innerText);
+
+  function stopAuto(msg) {
+    auto.on = false;
+    clearTimeout(auto.timer);
+    if (msg) say(msg); else render();
+  }
+
+  function canContinue() {
+    const s = load(lastProp);
+    if (s.exhausted) return stopAuto('Cuota agotada: auto parado.'), false;
+    if (s.count >= s.limit) return stopAuto(`Límite de hoy alcanzado (${s.limit}): auto parado.`), false;
+    if (!s.current && !s.queue.length) return stopAuto('Cola terminada.'), false;
+    return true;
+  }
+
+  async function startAuto() {
+    if (!lastProp) return;
+    auto.on = true;
+    render();
+    await autoStep();
+  }
+
+  async function autoStep() {
+    if (!auto.on || !canContinue()) return;
+    const before = location.href;
+    next();
+    // Wait for a new inspection result with its «Solicitar indexación» button.
+    const t0 = Date.now();
+    let btn = null;
+    while (auto.on && Date.now() - t0 < 60000) {
+      await sleep(1000);
+      if (location.href === before && Date.now() - t0 < 4000) continue;
+      if (challenged()) return stopAuto('Google pide verificación: auto parado. Resuélvela tú y vuelve a pulsar Auto.');
+      btn = findByText(/^(solicitar indexaci[oó]n|request indexing)$/i);
+      if (btn) break;
+    }
+    if (!auto.on) return;
+    if (!btn) return stopAuto('No aparece «Solicitar indexación»: auto parado.');
+    await sleep(jitter(2000, 4500));
+    if (!auto.on) return;
+    btn.click();
+    say('Solicitando indexación… (Google tarda hasta un minuto)');
+    // If no success/quota dialog arrives in time, stop rather than guess.
+    clearTimeout(auto.timer);
+    auto.timer = setTimeout(() => auto.on && stopAuto('Google no ha confirmado en 3 minutos: auto parado. Revisa la pantalla.'), 180000);
+  }
+
+  async function afterSuccess(node) {
+    clearTimeout(auto.timer);
+    if (!auto.on) return;
+    await sleep(jitter(1500, 3000));
+    const dialog = node.closest?.('[role="dialog"], [role="alertdialog"]') || document;
+    findByText(/^(cerrar|close|ok|entendido)$/i, dialog)?.click();
+    await sleep(jitter(4000, 9000));
+    autoStep();
+  }
+
   // Watch Search Console dialogs for the success or quota messages.
   let lastSignal = 0;
   function watch() {
@@ -364,12 +443,14 @@
           if (text.length > 2000) continue;
           if (SUCCESS_RE.test(text)) {
             lastSignal = Date.now();
-            return markDone(lastProp);
+            markDone(lastProp);
+            return afterSuccess(n);
           }
           if (QUOTA_RE.test(text) && /super|exceed|agot/i.test(text)) {
             lastSignal = Date.now();
             s.exhausted = true;
             save(lastProp, s);
+            stopAuto();
             return say('Google dice que la cuota de hoy está agotada en esta propiedad. La URL sigue pendiente.');
           }
         }
