@@ -1,0 +1,378 @@
+// ==UserScript==
+// @name         GSC Indexador
+// @namespace    https://github.com/gdelacc/gsc-indexador
+// @version      0.1.0
+// @description  Cola de URLs por propiedad para «Solicitar indexación» en Search Console, con contador de cuota diaria.
+// @author       gdelacc
+// @match        https://search.google.com/*
+// @run-at       document-start
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_xmlhttpRequest
+// @connect      *
+// @updateURL    https://raw.githubusercontent.com/gdelacc/gsc-indexador/main/gsc-indexador.user.js
+// @downloadURL  https://raw.githubusercontent.com/gdelacc/gsc-indexador/main/gsc-indexador.user.js
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  const DEFAULT_LIMIT = 10;
+  const HASH_KEY = '#gsci=';
+  const SUCCESS_RE = /solicitado la indexaci|indexaci[oó]n solicitada|cola de rastreo prioritari|indexing requested|priority crawl queue/i;
+  const QUOTA_RE = /cuota|quota/i;
+
+  // ---------- helpers ----------
+
+  // Google's daily quotas reset on Pacific time.
+  const quotaDay = () =>
+    new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Los_Angeles' }).format(new Date());
+
+  const currentProperty = () => {
+    const p = new URLSearchParams(location.search).get('resource_id');
+    return p ? decodeURIComponent(p) : null;
+  };
+
+  const belongsTo = (url, prop) => {
+    try {
+      if (prop.startsWith('sc-domain:')) {
+        const d = prop.slice(10).toLowerCase();
+        const h = new URL(url).hostname.toLowerCase();
+        return h === d || h.endsWith('.' + d);
+      }
+      return url.startsWith(prop);
+    } catch {
+      return false;
+    }
+  };
+
+  const shortProp = (p) => (p || '').replace(/^sc-domain:/, '').replace(/^https?:\/\//, '').replace(/\/$/, '');
+  const shortUrl = (u) => {
+    try { const x = new URL(u); return x.pathname + x.search || '/'; } catch { return u; }
+  };
+
+  const globalCfg = () => GM_getValue('cfg', { minimized: false });
+  const saveGlobalCfg = (c) => GM_setValue('cfg', c);
+
+  function load(prop) {
+    const s = GM_getValue('prop:' + prop, null) || {
+      queue: [], done: {}, day: '', count: 0, exhausted: false, current: null, limit: DEFAULT_LIMIT,
+    };
+    if (s.day !== quotaDay()) {
+      s.day = quotaDay();
+      s.count = 0;
+      s.exhausted = false;
+    }
+    return s;
+  }
+  const save = (prop, s) => GM_setValue('prop:' + prop, s);
+
+  function enqueue(prop, urls) {
+    const s = load(prop);
+    let added = 0, foreign = 0;
+    for (const raw of urls) {
+      const u = raw.trim();
+      if (!/^https?:\/\//.test(u)) continue;
+      if (!belongsTo(u, prop)) { foreign++; continue; }
+      if (s.queue.includes(u) || s.current === u) continue;
+      s.queue.push(u);
+      added++;
+    }
+    save(prop, s);
+    return { added, foreign };
+  }
+
+  // ---------- load queue from #gsci= link ----------
+
+  const pendingMsg = [];
+  if (location.hash.startsWith(HASH_KEY)) {
+    const prop = currentProperty();
+    const urls = decodeURIComponent(location.hash.slice(HASH_KEY.length)).split(/\n+/);
+    history.replaceState(null, '', location.pathname + location.search);
+    if (prop) {
+      const { added, foreign } = enqueue(prop, urls);
+      pendingMsg.push(`${added} URL añadidas a la cola` + (foreign ? ` (${foreign} de otra web, descartadas)` : ''));
+    } else {
+      pendingMsg.push('El enlace no trae la propiedad (resource_id): no se ha cargado nada.');
+    }
+  }
+
+  // ---------- sitemap ----------
+
+  const get = (url) =>
+    new Promise((resolve) =>
+      GM_xmlhttpRequest({
+        method: 'GET', url, timeout: 20000,
+        onload: (r) => resolve(r.status >= 200 && r.status < 300 ? r.responseText : null),
+        onerror: () => resolve(null), ontimeout: () => resolve(null),
+      }));
+
+  async function sitemapEntries(prop) {
+    const bases = prop.startsWith('sc-domain:')
+      ? [`https://${prop.slice(10)}/`, `https://www.${prop.slice(10)}/`]
+      : [prop];
+    for (const base of bases) {
+      const robots = await get(base + 'robots.txt');
+      const fromRobots = robots ? [...robots.matchAll(/^\s*sitemap:\s*(\S+)/gim)].map((m) => m[1]) : [];
+      const candidates = fromRobots.length ? fromRobots : [base + 'sitemap.xml', base + 'sitemap_index.xml'];
+      const entries = [];
+      for (const sm of candidates) await readSitemap(sm, entries, 0);
+      if (entries.length) return entries;
+    }
+    return [];
+  }
+
+  async function readSitemap(url, out, depth) {
+    const xml = await get(url);
+    if (!xml) return;
+    const doc = new DOMParser().parseFromString(xml, 'text/xml');
+    const children = [...doc.getElementsByTagNameNS('*', 'sitemap')];
+    if (children.length && depth < 2) {
+      for (const c of children.slice(0, 50)) {
+        const loc = c.getElementsByTagNameNS('*', 'loc')[0]?.textContent.trim();
+        if (loc) await readSitemap(loc, out, depth + 1);
+      }
+      return;
+    }
+    for (const u of doc.getElementsByTagNameNS('*', 'url')) {
+      const loc = u.getElementsByTagNameNS('*', 'loc')[0]?.textContent.trim();
+      const lastmod = u.getElementsByTagNameNS('*', 'lastmod')[0]?.textContent.trim().slice(0, 10) || '';
+      if (loc) out.push({ loc, lastmod });
+    }
+  }
+
+  async function loadFromSitemap(prop, days) {
+    const cutoff = new Date(Date.now() - days * 864e5).toISOString().slice(0, 10);
+    const s = load(prop);
+    const entries = await sitemapEntries(prop);
+    if (!entries.length) return 'No he encontrado el sitemap (probé robots.txt, sitemap.xml y sitemap_index.xml).';
+    const fresh = entries
+      .filter((e) => e.lastmod && e.lastmod >= cutoff)
+      // Skip URLs already requested after their last change.
+      .filter((e) => !(s.done[e.loc] && s.done[e.loc] >= e.lastmod))
+      .sort((a, b) => b.lastmod.localeCompare(a.lastmod))
+      .map((e) => e.loc);
+    const { added } = enqueue(prop, fresh);
+    const noDate = entries.filter((e) => !e.lastmod).length;
+    return `Sitemap: ${entries.length} URL, ${fresh.length} cambiadas desde ${cutoff}, ${added} nuevas en la cola.` +
+      (noDate ? ` ${noDate} sin fecha (ignoradas).` : '');
+  }
+
+  // ---------- Search Console interaction ----------
+
+  function inspectorInput() {
+    return [...document.querySelectorAll('input')].find((i) => {
+      const label = (i.getAttribute('aria-label') || '') + ' ' + (i.placeholder || '');
+      return /inspec/i.test(label) && i.offsetParent !== null;
+    });
+  }
+
+  function typeIntoInspector(url) {
+    const input = inspectorInput();
+    if (!input) return false;
+    input.focus();
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    setter.call(input, url);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    for (const type of ['keydown', 'keypress', 'keyup']) {
+      input.dispatchEvent(new KeyboardEvent(type, { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+    }
+    input.form?.requestSubmit?.();
+    return true;
+  }
+
+  // ---------- panel ----------
+
+  let ui = null;
+  let lastProp = null;
+  let message = pendingMsg.join(' · ');
+
+  function mount() {
+    const host = document.createElement('div');
+    host.id = 'gsc-indexador';
+    const root = host.attachShadow({ mode: 'open' });
+    root.innerHTML = `
+      <style>
+        :host { all: initial; }
+        .p { position: fixed; left: 16px; bottom: 16px; z-index: 2147483647; width: 320px;
+             font: 13px/1.4 system-ui, sans-serif; color: #202124; background: #fff;
+             border: 1px solid #dadce0; border-radius: 10px; box-shadow: 0 4px 16px rgba(0,0,0,.15); }
+        .h { display: flex; justify-content: space-between; align-items: center; padding: 8px 10px;
+             background: #1a73e8; color: #fff; border-radius: 10px 10px 0 0; cursor: pointer; }
+        .b { padding: 10px; display: grid; gap: 8px; }
+        .row { display: flex; gap: 6px; flex-wrap: wrap; }
+        button { font: inherit; padding: 4px 9px; border: 1px solid #dadce0; border-radius: 6px;
+                 background: #f8f9fa; cursor: pointer; }
+        button.main { background: #1a73e8; color: #fff; border-color: #1a73e8; }
+        button:disabled { opacity: .5; cursor: default; }
+        .cur { font-family: ui-monospace, monospace; font-size: 12px; word-break: break-all;
+               background: #f1f3f4; padding: 4px 6px; border-radius: 4px; }
+        .msg { font-size: 12px; color: #5f6368; }
+        .bad { color: #d93025; font-weight: 600; }
+        textarea { width: 100%; box-sizing: border-box; height: 120px; font: 12px ui-monospace, monospace; }
+        input { width: 50px; font: inherit; }
+        .hide { display: none; }
+        .lim { text-decoration: underline dotted; cursor: pointer; }
+      </style>
+      <div class="p">
+        <div class="h"><span class="t"></span><span class="mn">–</span></div>
+        <div class="b">
+          <div><span class="stats"></span></div>
+          <div class="cur"></div>
+          <div class="row">
+            <button class="main next">Siguiente ▶</button>
+            <button class="done">Hecho ✓</button>
+            <button class="skip">Saltar</button>
+          </div>
+          <div class="row">
+            <button class="sm">Sitemap</button> últimos <input class="days" type="number" value="7" min="1"> días
+          </div>
+          <div class="row">
+            <button class="edit">Editar cola</button>
+            <button class="clear">Vaciar cola</button>
+          </div>
+          <div class="editor hide">
+            <textarea placeholder="Una URL por línea"></textarea>
+            <div class="row"><button class="savequeue main">Guardar cola</button><button class="cancel">Cancelar</button></div>
+          </div>
+          <div class="msg"></div>
+        </div>
+      </div>`;
+    document.documentElement.appendChild(host);
+    const $ = (sel) => root.querySelector(sel);
+    ui = { host, $, root };
+
+    $('.h').onclick = () => { const c = globalCfg(); c.minimized = !c.minimized; saveGlobalCfg(c); render(); };
+    $('.next').onclick = next;
+    $('.done').onclick = () => markDone(lastProp);
+    $('.skip').onclick = skip;
+    $('.sm').onclick = async () => {
+      if (!lastProp) return;
+      say('Leyendo el sitemap…');
+      say(await loadFromSitemap(lastProp, Math.max(1, +$('.days').value || 7)));
+    };
+    $('.edit').onclick = () => {
+      const s = load(lastProp);
+      $('textarea').value = s.queue.join('\n');
+      $('.editor').classList.remove('hide');
+    };
+    $('.cancel').onclick = () => $('.editor').classList.add('hide');
+    $('.savequeue').onclick = () => {
+      const s = load(lastProp);
+      s.queue = [];
+      save(lastProp, s);
+      const { added, foreign } = enqueue(lastProp, $('textarea').value.split(/\n+/));
+      $('.editor').classList.add('hide');
+      say(`Cola guardada: ${added} URL` + (foreign ? ` (${foreign} de otra web, descartadas)` : '') + '.');
+    };
+    $('.clear').onclick = () => {
+      const s = load(lastProp); s.queue = []; s.current = null; save(lastProp, s); say('Cola vaciada.');
+    };
+    $('.stats').onclick = (e) => {
+      if (!e.target.classList.contains('lim')) return;
+      const s = load(lastProp);
+      s.limit = s.limit >= 20 ? 5 : s.limit + 1; // cycle 5..20 by click
+      save(lastProp, s);
+      render();
+    };
+  }
+
+  function say(m) { message = m; render(); }
+
+  function render() {
+    if (!ui) return;
+    const prop = currentProperty();
+    lastProp = prop;
+    const { $ } = ui;
+    const min = globalCfg().minimized;
+    $('.b').classList.toggle('hide', min || !prop);
+    if (!prop) { $('.t').textContent = 'Indexador · abre una propiedad'; return; }
+    const s = load(prop);
+    save(prop, s);
+    $('.t').textContent = `Indexador · ${shortProp(prop)}` + (min ? `  ${s.count}/${s.limit} · cola ${s.queue.length}` : '');
+    $('.mn').textContent = min ? '+' : '–';
+    $('.stats').innerHTML =
+      `Hoy: <b>${s.count}</b>/<span class="lim" title="Clic para cambiar el límite">${s.limit}</span>` +
+      ` · Cola: <b>${s.queue.length}</b>` +
+      (s.exhausted ? ' · <span class="bad">cuota agotada hasta mañana</span>' : '');
+    $('.cur').textContent = s.current ? shortUrl(s.current) : '— (pulsa Siguiente)';
+    $('.cur').title = s.current || '';
+    const blocked = s.exhausted || s.count >= s.limit;
+    $('.next').disabled = blocked || (!s.current && !s.queue.length);
+    $('.done').disabled = !s.current;
+    $('.skip').disabled = !s.current;
+    $('.msg').textContent = message;
+  }
+
+  function next() {
+    const prop = lastProp;
+    const s = load(prop);
+    if (!s.current) s.current = s.queue.shift() || null;
+    save(prop, s);
+    if (!s.current) return say('La cola está vacía.');
+    if (typeIntoInspector(s.current)) {
+      say('Inspeccionando… cuando cargue, pulsa «Solicitar indexación».');
+    } else {
+      navigator.clipboard?.writeText(s.current);
+      say('No encuentro el buscador de inspección: he copiado la URL, pégala arriba.');
+    }
+  }
+
+  function markDone(prop) {
+    const s = load(prop);
+    if (!s.current) return;
+    s.done[s.current] = new Date().toISOString().slice(0, 10);
+    s.count++;
+    const was = s.current;
+    s.current = null;
+    save(prop, s);
+    say(`Hecho: ${shortUrl(was)}` + (s.count >= s.limit ? ' · has llegado al límite de hoy.' : ''));
+  }
+
+  function skip() {
+    const s = load(lastProp);
+    if (s.current) s.queue.push(s.current);
+    s.current = null;
+    save(lastProp, s);
+    say('Saltada (va al final de la cola).');
+  }
+
+  // Watch Search Console dialogs for the success or quota messages.
+  let lastSignal = 0;
+  function watch() {
+    new MutationObserver((muts) => {
+      if (!lastProp || Date.now() - lastSignal < 3000) return;
+      const s = load(lastProp);
+      if (!s.current) return;
+      for (const m of muts) {
+        for (const n of m.addedNodes) {
+          if (n.nodeType !== 1 || ui?.host.contains(n)) continue;
+          const text = n.textContent || '';
+          if (text.length > 2000) continue;
+          if (SUCCESS_RE.test(text)) {
+            lastSignal = Date.now();
+            return markDone(lastProp);
+          }
+          if (QUOTA_RE.test(text) && /super|exceed|agot/i.test(text)) {
+            lastSignal = Date.now();
+            s.exhausted = true;
+            save(lastProp, s);
+            return say('Google dice que la cuota de hoy está agotada en esta propiedad. La URL sigue pendiente.');
+          }
+        }
+      }
+    }).observe(document.body, { childList: true, subtree: true });
+  }
+
+  function start() {
+    mount();
+    watch();
+    render();
+    // Search Console is a SPA: follow property changes.
+    let href = location.href;
+    setInterval(() => { if (location.href !== href) { href = location.href; render(); } }, 1000);
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
+  else start();
+})();
