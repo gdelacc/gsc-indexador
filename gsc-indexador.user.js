@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GSC Indexador
 // @namespace    https://github.com/gdelacc/gsc-indexador
-// @version      0.1.0
+// @version      0.1.1
 // @description  Cola de URLs por propiedad para «Solicitar indexación» en Search Console, con contador de cuota diaria.
 // @author       gdelacc
 // @match        https://search.google.com/*
@@ -187,57 +187,69 @@
   let lastProp = null;
   let message = pendingMsg.join(' · ');
 
+  // Search Console enforces Trusted Types, so the panel is built with DOM APIs (no innerHTML).
+  const CSS = `
+    :host { all: initial; }
+    .p { position: fixed; left: 16px; bottom: 16px; z-index: 2147483647; width: 320px;
+         font: 13px/1.4 system-ui, sans-serif; color: #202124; background: #fff;
+         border: 1px solid #dadce0; border-radius: 10px; box-shadow: 0 4px 16px rgba(0,0,0,.15); }
+    .h { display: flex; justify-content: space-between; align-items: center; padding: 8px 10px;
+         background: #1a73e8; color: #fff; border-radius: 10px 10px 0 0; cursor: pointer; }
+    .b { padding: 10px; display: grid; gap: 8px; }
+    .row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+    button { font: inherit; padding: 4px 9px; border: 1px solid #dadce0; border-radius: 6px;
+             background: #f8f9fa; cursor: pointer; }
+    button.main { background: #1a73e8; color: #fff; border-color: #1a73e8; }
+    button:disabled { opacity: .5; cursor: default; }
+    .cur { font-family: ui-monospace, monospace; font-size: 12px; word-break: break-all;
+           background: #f1f3f4; padding: 4px 6px; border-radius: 4px; }
+    .msg { font-size: 12px; color: #5f6368; }
+    .bad { color: #d93025; font-weight: 600; }
+    textarea { width: 100%; box-sizing: border-box; height: 120px; font: 12px ui-monospace, monospace; }
+    input { width: 50px; font: inherit; }
+    .hide { display: none; }
+    .lim { text-decoration: underline dotted; cursor: pointer; }`;
+
+  function h(tag, attrs = {}, ...children) {
+    const el = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      if (k === 'class') el.className = v; else el.setAttribute(k, v);
+    }
+    for (const c of children) el.append(c);
+    return el;
+  }
+
+  function buildPanel() {
+    return h('div', { class: 'p' },
+      h('div', { class: 'h' }, h('span', { class: 't' }), h('span', { class: 'mn' }, '–')),
+      h('div', { class: 'b' },
+        h('div', {}, h('span', { class: 'stats' })),
+        h('div', { class: 'cur' }),
+        h('div', { class: 'row' },
+          h('button', { class: 'main next' }, 'Siguiente ▶'),
+          h('button', { class: 'done' }, 'Hecho ✓'),
+          h('button', { class: 'skip' }, 'Saltar')),
+        h('div', { class: 'row' },
+          h('button', { class: 'sm' }, 'Sitemap'), ' últimos ',
+          h('input', { class: 'days', type: 'number', value: '7', min: '1' }), ' días'),
+        h('div', { class: 'row' },
+          h('button', { class: 'edit' }, 'Editar cola'),
+          h('button', { class: 'clear' }, 'Vaciar cola')),
+        h('div', { class: 'editor hide' },
+          h('textarea', { placeholder: 'Una URL por línea' }),
+          h('div', { class: 'row' },
+            h('button', { class: 'savequeue main' }, 'Guardar cola'),
+            h('button', { class: 'cancel' }, 'Cancelar'))),
+        h('div', { class: 'msg' })));
+  }
+
   function mount() {
     const host = document.createElement('div');
     host.id = 'gsc-indexador';
     const root = host.attachShadow({ mode: 'open' });
-    root.innerHTML = `
-      <style>
-        :host { all: initial; }
-        .p { position: fixed; left: 16px; bottom: 16px; z-index: 2147483647; width: 320px;
-             font: 13px/1.4 system-ui, sans-serif; color: #202124; background: #fff;
-             border: 1px solid #dadce0; border-radius: 10px; box-shadow: 0 4px 16px rgba(0,0,0,.15); }
-        .h { display: flex; justify-content: space-between; align-items: center; padding: 8px 10px;
-             background: #1a73e8; color: #fff; border-radius: 10px 10px 0 0; cursor: pointer; }
-        .b { padding: 10px; display: grid; gap: 8px; }
-        .row { display: flex; gap: 6px; flex-wrap: wrap; }
-        button { font: inherit; padding: 4px 9px; border: 1px solid #dadce0; border-radius: 6px;
-                 background: #f8f9fa; cursor: pointer; }
-        button.main { background: #1a73e8; color: #fff; border-color: #1a73e8; }
-        button:disabled { opacity: .5; cursor: default; }
-        .cur { font-family: ui-monospace, monospace; font-size: 12px; word-break: break-all;
-               background: #f1f3f4; padding: 4px 6px; border-radius: 4px; }
-        .msg { font-size: 12px; color: #5f6368; }
-        .bad { color: #d93025; font-weight: 600; }
-        textarea { width: 100%; box-sizing: border-box; height: 120px; font: 12px ui-monospace, monospace; }
-        input { width: 50px; font: inherit; }
-        .hide { display: none; }
-        .lim { text-decoration: underline dotted; cursor: pointer; }
-      </style>
-      <div class="p">
-        <div class="h"><span class="t"></span><span class="mn">–</span></div>
-        <div class="b">
-          <div><span class="stats"></span></div>
-          <div class="cur"></div>
-          <div class="row">
-            <button class="main next">Siguiente ▶</button>
-            <button class="done">Hecho ✓</button>
-            <button class="skip">Saltar</button>
-          </div>
-          <div class="row">
-            <button class="sm">Sitemap</button> últimos <input class="days" type="number" value="7" min="1"> días
-          </div>
-          <div class="row">
-            <button class="edit">Editar cola</button>
-            <button class="clear">Vaciar cola</button>
-          </div>
-          <div class="editor hide">
-            <textarea placeholder="Una URL por línea"></textarea>
-            <div class="row"><button class="savequeue main">Guardar cola</button><button class="cancel">Cancelar</button></div>
-          </div>
-          <div class="msg"></div>
-        </div>
-      </div>`;
+    const style = document.createElement('style');
+    style.textContent = CSS;
+    root.append(style, buildPanel());
     document.documentElement.appendChild(host);
     const $ = (sel) => root.querySelector(sel);
     ui = { host, $, root };
@@ -291,10 +303,11 @@
     save(prop, s);
     $('.t').textContent = `Indexador · ${shortProp(prop)}` + (min ? `  ${s.count}/${s.limit} · cola ${s.queue.length}` : '');
     $('.mn').textContent = min ? '+' : '–';
-    $('.stats').innerHTML =
-      `Hoy: <b>${s.count}</b>/<span class="lim" title="Clic para cambiar el límite">${s.limit}</span>` +
-      ` · Cola: <b>${s.queue.length}</b>` +
-      (s.exhausted ? ' · <span class="bad">cuota agotada hasta mañana</span>' : '');
+    $('.stats').replaceChildren(
+      'Hoy: ', h('b', {}, String(s.count)), '/',
+      h('span', { class: 'lim', title: 'Clic para cambiar el límite' }, String(s.limit)),
+      ' · Cola: ', h('b', {}, String(s.queue.length)),
+      ...(s.exhausted ? [' · ', h('span', { class: 'bad' }, 'cuota agotada hasta mañana')] : []));
     $('.cur').textContent = s.current ? shortUrl(s.current) : '— (pulsa Siguiente)';
     $('.cur').title = s.current || '';
     const blocked = s.exhausted || s.count >= s.limit;
