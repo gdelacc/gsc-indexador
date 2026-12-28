@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GSC Indexador
 // @namespace    https://github.com/gdelacc/gsc-indexador
-// @version      0.2.0
+// @version      0.2.1
 // @description  Cola de URLs por propiedad para «Solicitar indexación» en Search Console, con contador de cuota diaria.
 // @author       gdelacc
 // @match        https://search.google.com/*
@@ -368,9 +368,15 @@
       .find(Boolean);
   }
 
-  // A visible reCAPTCHA or Google's "unusual traffic" wording means a human must step in.
+  // Search Console keeps an invisible reCAPTCHA badge (api2/anchor) after the first request; that is
+  // not a challenge. A real challenge shows the api2/bframe iframe inside the viewport.
   const challenged = () =>
-    [...document.querySelectorAll('iframe')].some((f) => /recaptcha/.test(f.src) && visible(f)) ||
+    [...document.querySelectorAll('iframe')].some((f) => {
+      if (!/recaptcha\/.*bframe/.test(f.src)) return false;
+      const r = f.getBoundingClientRect();
+      return r.width > 100 && r.height > 100 && r.top < innerHeight && r.left < innerWidth &&
+        getComputedStyle(f).visibility !== 'hidden' && f.closest('[style*="visibility: hidden"]') === null;
+    }) ||
     /no soy un robot|not a robot|tr[aá]fico inusual|unusual traffic/i.test(document.body.innerText);
 
   function stopAuto(msg) {
